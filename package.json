@@ -1,0 +1,14 @@
+{
+  "name": "shiftline-voice-ai",
+  "version": "1.0.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "ShiftLine AI — Real-time Twilio ConversationRelay Voice AI Agent for On-Call Incident Triage, Live HTTP Diagnostics, Barge-In & Runbook Execution",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test tests/shiftline.test.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}

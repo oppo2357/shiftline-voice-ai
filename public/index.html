@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ShiftLine AI — Twilio ConversationRelay On-Call Incident Voice Agent</title>
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <div class="brand">
+          <span class="brand-mark">SL</span>
+          <div>
+            <strong>ShiftLine AI</strong>
+            <span class="brand-sub">Twilio ConversationRelay Voice Agent · On-Call Incident Dispatch</span>
+          </div>
+        </div>
+        <div class="header-badges">
+          <span id="badge-ws" class="pill pill-neutral">War Room WS: Connecting…</span>
+          <a href="/twiml/inbound" target="_blank" rel="noopener" class="nav-link">Inspect Live TwiML</a>
+          <a href="/api/health" target="_blank" rel="noopener" class="nav-link">/api/health</a>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="hero">
+        <div>
+          <p class="eyebrow">Twilio ConversationRelay + WebSockets + Real Live HTTP Diagnostics</p>
+          <h1>Hands-free voice incident triage with real-time probes, barge-in, DTMF &amp; gated runbooks.</h1>
+          <p class="lead">
+            ShiftLine AI answers inbound on-call pages and places outbound escalation calls over Twilio <code>&lt;ConversationRelay&gt;</code>. Mid-call, it executes real HTTPS health probes against live Cloud Run services, enforces spoken confirmation before mutating runbooks, handles barge-in interrupts and DTMF fallbacks, and streams every SHA-256 audit receipt to this War Room.
+          </p>
+        </div>
+        <div class="endpoint-card">
+          <h3>Live Twilio Webhook &amp; Relay Endpoints</h3>
+          <div class="kv"><span>Inbound TwiML:</span><code id="ep-twiml">loading…</code></div>
+          <div class="kv"><span>Relay WebSocket:</span><code id="ep-ws">loading…</code></div>
+          <div class="kv"><span>PSTN Mode:</span><strong id="ep-pstn">Checking…</strong></div>
+        </div>
+      </section>
+
+      <div class="main-grid">
+        <!-- LEFT COLUMN: INCIDENTS + VOICE CALL SIMULATOR -->
+        <section class="panel">
+          <div class="panel-header">
+            <div>
+              <h2>1. Active Production Incidents</h2>
+              <p class="muted">Select an incident to triage via live Twilio ConversationRelay WebSocket.</p>
+            </div>
+          </div>
+          <div id="incident-list" class="incident-list"></div>
+
+          <div class="divider"></div>
+
+          <div class="panel-header">
+            <div>
+              <h2>2. Live ConversationRelay Voice Call Console</h2>
+              <p class="muted">Speaks the exact Twilio <code>setup / prompt / dtmf / interrupt / text / end</code> JSON protocol over live WebSocket.</p>
+            </div>
+            <div class="call-controls">
+              <button id="btn-start-call" class="btn-primary" type="button">📞 Start Live Relay Call</button>
+              <button id="btn-end-call" class="btn-decline hidden" type="button">Hang Up</button>
+            </div>
+          </div>
+
+          <div class="quick-bar">
+            <button type="button" class="chip" data-say="Run a live health probe">🩺 "Run a live health probe"</button>
+            <button type="button" class="chip" data-say="Acknowledge incident">✅ "Acknowledge incident"</button>
+            <button type="button" class="chip" data-say="Drain canary">🛡️ "Drain canary"</button>
+            <button type="button" class="chip" data-say="Confirm">⚡ "Confirm"</button>
+            <button type="button" class="chip" data-say="Escalate to bridge">📣 "Escalate to bridge"</button>
+          </div>
+
+          <form id="voice-form" class="voice-input-row">
+            <input id="voice-text" type="text" placeholder="Type or speak caller utterance (e.g., 'run live health probe')…" disabled />
+            <button id="btn-mic" class="btn-secondary" type="button" disabled title="Use browser microphone">🎙️ Mic</button>
+            <button id="btn-send-voice" class="btn-primary" type="submit" disabled>Send</button>
+            <button id="btn-interrupt" class="btn-warn" type="button" disabled title="Simulate caller barge-in interrupt">✋ Barge-In</button>
+          </form>
+
+          <div class="dtmf-row">
+            <span class="muted" style="font-size:12px;">DTMF Keypad:</span>
+            <button type="button" class="dtmf-btn" data-dtmf="1" disabled>1 · Ack</button>
+            <button type="button" class="dtmf-btn" data-dtmf="2" disabled>2 · Live Probe</button>
+            <button type="button" class="dtmf-btn" data-dtmf="3" disabled>3 · Drain Canary</button>
+            <button type="button" class="dtmf-btn" data-dtmf="9" disabled>9 · Escalate</button>
+            <label class="tts-toggle"><input id="chk-tts" type="checkbox" /> Browser TTS Audio</label>
+          </div>
+
+          <div id="transcript-box" class="transcript-box">
+            <p class="muted">Click <strong>Start Live Relay Call</strong> to open a real WebSocket session to <code>/ws/conversation-relay</code>.</p>
+          </div>
+        </section>
+
+        <!-- RIGHT COLUMN: REAL-TIME AUDIT LEDGER + PROTOCOL FRAMES -->
+        <section class="panel">
+          <h2>3. Real-Time Tool Receipts &amp; SHA-256 Audit Log</h2>
+          <p class="muted" style="margin-bottom:10px;">Every live HTTP probe, spoken runbook confirmation, barge-in, and escalation is recorded in real time.</p>
+          <div id="audit-list" class="audit-list"></div>
+
+          <div class="divider"></div>
+
+          <h2>4. Live ConversationRelay Wire Frames</h2>
+          <p class="muted" style="margin-bottom:8px;">Raw JSON frames exchanged with <code>/ws/conversation-relay</code>.</p>
+          <pre id="wire-log" class="wire-box">Waiting for ConversationRelay WebSocket session…</pre>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>
