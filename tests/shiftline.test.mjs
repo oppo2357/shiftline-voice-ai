@@ -7,6 +7,7 @@ import {
   verifyTwilioSignature,
 } from "../src/twilio-security.mjs";
 import { createShiftLineServer } from "../src/server.mjs";
+import { createIncidentStore, processVoiceIntent, runLiveHttpProbe } from "../src/incident-engine.mjs";
 
 test("Twilio X-Twilio-Signature HMAC-SHA1 verification passes valid and rejects tampered", () => {
   const token = "test-twilio-auth-token";
@@ -126,4 +127,85 @@ test("Full Twilio ConversationRelay WebSocket E2E: setup -> live probe -> gated 
   } finally {
     server.close();
   }
+});
+
+test("Safety gate rejects negative confirmation ('No, don\\'t do it') without executing drain", async () => {
+  const store = createIncidentStore();
+  const session = {
+    callSid: "CA-NEG-1",
+    from: "+14155550199",
+    incidentId: "INC-901",
+    pendingAction: null,
+    turns: [],
+  };
+
+  const prop = await processVoiceIntent({ store, session, utterance: "drain canary" });
+  assert.match(prop.spoken, /Safety check required/i);
+  assert.ok(session.pendingAction);
+
+  const neg = await processVoiceIntent({ store, session, utterance: "No, don't do it" });
+  assert.match(neg.spoken, /Cancelled/i);
+  assert.equal(session.pendingAction, null);
+  assert.equal(store.getActiveIncident("INC-901").status, "TRIGGERED");
+  assert.equal(store.getActiveIncident("INC-901").mitigationActions.length, 0);
+});
+
+test("HTTP hardening: malformed URL returns 400, /twiml/handoff returns <Dial><Conference>, outbound enforces JSON + ADMIN_TOKEN", async () => {
+  const { server } = createShiftLineServer({
+    adminToken: "super-secret-admin-token",
+    twilioAccountSid: "AC123",
+    twilioAuthToken: "tok123",
+    twilioPhoneNumber: "+14155550100",
+    enforceTwilioSignature: false,
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+  const httpBase = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Malformed URL must NOT crash server
+    const badUrlRes = await fetch(`${httpBase}/%E0`);
+    assert.equal(badUrlRes.status, 400);
+
+    // 2. Real Twilio <Connect action> handoff returns <Dial><Conference>
+    const handoffBody = new URLSearchParams({
+      HandoffData: JSON.stringify({ reason: "oncall_escalation", incidentId: "INC-901" }),
+    });
+    const handoffRes = await fetch(`${httpBase}/twiml/handoff`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: handoffBody.toString(),
+    });
+    assert.equal(handoffRes.status, 200);
+    const handoffXml = await handoffRes.text();
+    assert.match(handoffXml, /<Dial>/);
+    assert.match(handoffXml, /<Conference[^>]*>shiftline-war-room-INC-901<\/Conference>/);
+
+    // 3. Outbound toll-fraud & CSRF protection
+    const noJsonRes = await fetch(`${httpBase}/api/calls/outbound`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: JSON.stringify({ to: "+14155550199" }),
+    });
+    assert.equal(noJsonRes.status, 415);
+
+    const noAuthRes = await fetch(`${httpBase}/api/calls/outbound`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ to: "+14155550199" }),
+    });
+    assert.equal(noAuthRes.status, 401);
+  } finally {
+    server.close();
+  }
+});
+
+test("runLiveHttpProbe blocks 3xx redirects to preserve SSRF allowlist", async () => {
+  const redirectFetch = async () => ({ status: 302, ok: false, text: async () => "" });
+  const res = await runLiveHttpProbe(
+    "https://geckoguard-solana-262249810904.us-central1.run.app/api/health",
+    redirectFetch
+  );
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /redirect/i);
 });

@@ -9,6 +9,12 @@ function wsBase() {
   return `${proto}//${window.location.host}`;
 }
 
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+  ));
+}
+
 function logWire(dir, obj) {
   const ts = new Date().toISOString().slice(11, 19) + "Z";
   wireLines.unshift(`[${ts}] ${dir} ${JSON.stringify(obj)}`);
@@ -50,13 +56,13 @@ function renderIncidents(list) {
     div.innerHTML = `
       <div>
         <div class="inc-title">
-          <span class="pill ${sevClass}">${inc.severity}</span> ${inc.id} · ${inc.service}
+          <span class="pill ${sevClass}">${esc(inc.severity)}</span> ${esc(inc.id)} · ${esc(inc.service)}
         </div>
-        <div class="inc-meta">${inc.summary}</div>
+        <div class="inc-meta">${esc(inc.summary)}</div>
       </div>
       <div style="text-align:right;white-space:nowrap;">
-        <span class="pill ${stClass}">${inc.status}</span><br>
-        <span class="inc-meta">${inc.owner}</span>
+        <span class="pill ${stClass}">${esc(inc.status)}</span><br>
+        <span class="inc-meta">${esc(inc.owner)}</span>
       </div>
     `;
     div.onclick = () => {
@@ -79,10 +85,10 @@ function renderAudit(items) {
       (a) => `
       <div class="audit-item">
         <div class="audit-top">
-          <span><strong>${a.event}</strong> · ${a.incidentId}</span>
-          <span>${a.receiptId} · ${a.timestampUtc.slice(11)}</span>
+          <span><strong>${esc(a.event)}</strong> · ${esc(a.incidentId)}</span>
+          <span>${esc(a.receiptId)} · ${esc(String(a.timestampUtc || "").slice(11))}</span>
         </div>
-        <div>${a.detail}</div>
+        <div>${esc(a.detail)}</div>
       </div>
     `
     )

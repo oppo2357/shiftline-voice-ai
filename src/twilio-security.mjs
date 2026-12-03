@@ -38,11 +38,12 @@ export function escapeXml(str) {
  */
 export function buildConversationRelayTwiml({
   wsUrl,
+  actionUrl = "",
   welcomeGreeting,
   language = "en-US",
   ttsProvider = "Google",
   voice = "en-US-Journey-F",
-  transcriptionProvider = "deepgram",
+  transcriptionProvider = "Deepgram",
   parameters = {},
 }) {
   const paramTags = Object.entries(parameters)
@@ -51,11 +52,14 @@ export function buildConversationRelayTwiml({
     .join("\n");
 
   const inner = paramTags ? `\n${paramTags}\n    ` : "";
+  const connectOpen = actionUrl
+    ? `  <Connect action="${escapeXml(actionUrl)}">`
+    : "  <Connect>";
 
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<Response>",
-    "  <Connect>",
+    connectOpen,
     `    <ConversationRelay url="${escapeXml(wsUrl)}" welcomeGreeting="${escapeXml(welcomeGreeting)}" dtmfDetection="true" interruptible="true" language="${escapeXml(language)}" ttsProvider="${escapeXml(ttsProvider)}" voice="${escapeXml(voice)}" transcriptionProvider="${escapeXml(transcriptionProvider)}">${inner}</ConversationRelay>`,
     "  </Connect>",
     "</Response>",

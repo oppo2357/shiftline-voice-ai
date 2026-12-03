@@ -9,6 +9,30 @@ const SAFE_PROBE_HOSTS = new Set([
   "payfair-solana-262249810904.us-central1.run.app",
 ]);
 
+const DEFAULT_PROBE_URL = "https://gridshift-desk-262249810904.us-central1.run.app/api/health";
+const MAX_INCIDENTS = 50;
+const PENDING_ACTION_TTL_MS = 30_000;
+
+export function maskCaller(value) {
+  const s = String(value || "").trim();
+  if (!s) return "unknown";
+  if (/^\+?\d{7,15}$/.test(s)) {
+    return `${s.slice(0, 4)}***${s.slice(-4)}`;
+  }
+  return s.slice(0, 32);
+}
+
+function sanitizeProbeUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return DEFAULT_PROBE_URL;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "https:" && SAFE_PROBE_HOSTS.has(parsed.hostname)) {
+      return parsed.href;
+    }
+  } catch {}
+  return DEFAULT_PROBE_URL;
+}
+
 export function createIncidentStore() {
   const now = Date.now();
   const incidents = [
@@ -77,10 +101,7 @@ export function createIncidentStore() {
         service: String(service || "custom-service").slice(0, 64),
         region: String(region || "us-central1").slice(0, 32),
         summary: String(summary || "Production alert triggered via War Room").slice(0, 180),
-        probeUrl:
-          probeUrl && /^https:\/\//i.test(probeUrl)
-            ? probeUrl
-            : "https://gridshift-desk-262249810904.us-central1.run.app/api/health",
+        probeUrl: sanitizeProbeUrl(probeUrl),
         status: "TRIGGERED",
         owner: "unassigned",
         triggeredAtUtc: new Date().toISOString().slice(0, 19) + "Z",
@@ -88,19 +109,23 @@ export function createIncidentStore() {
         mitigationActions: [],
       };
       incidents.unshift(inc);
+      if (incidents.length > MAX_INCIDENTS) incidents.length = MAX_INCIDENTS;
       this.recordAudit("INCIDENT_CREATED", id, `${inc.severity} ${inc.service}: ${inc.summary}`);
       return inc;
     },
 
     recordAudit(event, incidentId, detail, meta = {}) {
       const ts = new Date().toISOString().slice(0, 19) + "Z";
+      const prevReceipt = auditLog[0]?.receiptId || "GENESIS";
       const hash = crypto
         .createHash("sha256")
-        .update(`${ts}|${event}|${incidentId}|${detail}`)
+        .update(`${prevReceipt}|${ts}|${event}|${incidentId}|${detail}|${crypto.randomBytes(4).toString("hex")}`)
         .digest("hex")
         .slice(0, 12)
         .toUpperCase();
-      const rec = { receiptId: `SL-${hash}`, timestampUtc: ts, event, incidentId, detail, meta };
+      const safeMeta = { ...meta };
+      if (safeMeta.caller) safeMeta.caller = maskCaller(safeMeta.caller);
+      const rec = { receiptId: `SL-${hash}`, prevReceiptId: prevReceipt, timestampUtc: ts, event, incidentId, detail, meta: safeMeta };
       auditLog.unshift(rec);
       if (auditLog.length > 60) auditLog.length = 60;
       return rec;
@@ -111,7 +136,7 @@ export function createIncidentStore() {
 /**
  * Execute a real live HTTPS diagnostic health probe (strict SSRF allowlist on known HTTPS targets).
  */
-export async function runLiveHttpProbe(probeUrl, fetchImpl = fetch) {
+export async function runLiveHttpProbe(probeUrl, fetchImpl = fetch, { signal = null, timeoutMs = 2500 } = {}) {
   let parsed;
   try {
     parsed = new URL(probeUrl);
@@ -127,12 +152,29 @@ export async function runLiveHttpProbe(probeUrl, fetchImpl = fetch) {
     };
   }
   const t0 = Date.now();
+  const timeoutSignal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(timeoutMs) : undefined;
+  const combinedSignal =
+    signal && timeoutSignal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([signal, timeoutSignal])
+      : signal || timeoutSignal;
+
   try {
     const res = await fetchImpl(parsed.href, {
       method: "GET",
+      redirect: "manual",
+      signal: combinedSignal,
       headers: { Accept: "application/json", "User-Agent": "ShiftLine-VoiceAI-Probe/1.0" },
     });
     const latencyMs = Date.now() - t0;
+    if (res.status >= 300 && res.status < 400) {
+      return {
+        ok: false,
+        status: res.status,
+        latencyMs,
+        host: parsed.hostname,
+        reason: `Blocked HTTP ${res.status} redirect to preserve SSRF allowlist`,
+      };
+    }
     const text = await res.text();
     let snippet = text.slice(0, 140);
     try {
@@ -152,7 +194,7 @@ export async function runLiveHttpProbe(probeUrl, fetchImpl = fetch) {
       status: 0,
       latencyMs: Date.now() - t0,
       host: parsed.hostname,
-      reason: err?.message || "Network timeout",
+      reason: err?.name === "TimeoutError" ? `Probe timed out after ${timeoutMs}ms` : err?.message || "Network timeout",
     };
   }
 }
@@ -166,6 +208,8 @@ export async function processVoiceIntent({
   session,
   utterance,
   fetchImpl = fetch,
+  signal = null,
+  onFiller = null,
 }) {
   const text = String(utterance || "").trim();
   const lower = text.toLowerCase();
@@ -176,37 +220,46 @@ export async function processVoiceIntent({
   // 1. Check pending confirmation gate for mutating runbook action!
   if (session.pendingAction) {
     const pending = session.pendingAction;
-    if (/\b(confirm|yes|proceed|do it|execute|approve|go ahead)\b/i.test(lower)) {
+    const isExpired = pending.expiresAtMs && Date.now() > pending.expiresAtMs;
+    const wrongIncident = pending.incidentId && pending.incidentId !== inc.id;
+    if (isExpired || wrongIncident) {
       session.pendingAction = null;
-      const receipt = store.recordAudit(
-        "RUNBOOK_EXECUTED",
-        inc.id,
-        `Executed ${pending.action} on ${inc.service} via voice confirmation`,
-        { callSid: session.callSid, caller: session.from }
-      );
-      inc.mitigationActions.push({
-        action: pending.action,
-        executedAtUtc: receipt.timestampUtc,
-        receiptId: receipt.receiptId,
-      });
-      if (pending.action === "drain_canary" || pending.action === "scale_replicas") {
-        inc.status = "MITIGATING";
+    } else {
+      // CRITICAL SAFETY ORDER: evaluate negative/cancel phrases BEFORE positive confirmation
+      // so "don't do it" or "no, do not proceed" NEVER executes a production runbook action!
+      const isNegative = /\b(cancel|no|not|don'?t|do not|abort|stop|never mind|hold on|wait)\b/i.test(lower);
+      if (isNegative) {
+        session.pendingAction = null;
+        store.recordAudit("RUNBOOK_CANCELLED", inc.id, `Caller cancelled ${pending.action}`);
+        return {
+          spoken: `Cancelled ${pending.label}. No production changes were made. What would you like to check next?`,
+          toolCalls,
+          endCall: false,
+        };
       }
-      toolCalls.push({ tool: "execute_runbook_action", args: pending, result: receipt });
-      return {
-        spoken: `Confirmed. Executed ${pending.label} on ${inc.service}. Audit receipt ${receipt.receiptId} is logged and incident ${inc.id} is now marked mitigating. Would you like me to run a live health probe to verify recovery, or press 9 to transfer to the war room bridge?`,
-        toolCalls,
-        endCall: false,
-      };
-    }
-    if (/\b(cancel|no|abort|stop|never mind)\b/i.test(lower)) {
-      session.pendingAction = null;
-      store.recordAudit("RUNBOOK_CANCELLED", inc.id, `Caller cancelled ${pending.action}`);
-      return {
-        spoken: `Cancelled ${pending.label}. No production changes were made. What would you like to check next?`,
-        toolCalls,
-        endCall: false,
-      };
+      if (/\b(confirm|yes|proceed|do it|execute|approve|go ahead)\b/i.test(lower)) {
+        session.pendingAction = null;
+        const receipt = store.recordAudit(
+          "RUNBOOK_EXECUTED",
+          inc.id,
+          `Executed ${pending.action} on ${inc.service} via voice confirmation`,
+          { callSid: session.callSid, caller: session.from }
+        );
+        inc.mitigationActions.push({
+          action: pending.action,
+          executedAtUtc: receipt.timestampUtc,
+          receiptId: receipt.receiptId,
+        });
+        if (pending.action === "drain_canary" || pending.action === "scale_replicas") {
+          inc.status = "MITIGATING";
+        }
+        toolCalls.push({ tool: "execute_runbook_action", args: pending, result: receipt });
+        return {
+          spoken: `Confirmed. Executed ${pending.label} on ${inc.service}. Audit receipt ${receipt.receiptId} is logged and incident ${inc.id} is now marked mitigating. Would you like me to run a live health probe to verify recovery, or press 9 to transfer to the war room bridge?`,
+          toolCalls,
+          endCall: false,
+        };
+      }
     }
   }
 
@@ -229,7 +282,7 @@ export async function processVoiceIntent({
     };
     toolCalls.push({ tool: "escalate_handoff", args: { incidentId: inc.id }, result: handoffData });
     return {
-      spoken: `Escalating incident ${inc.id} to the secondary on-call bridge now. I am passing your full triage summary and audit receipt ${receipt.receiptId}. Connecting you.`,
+      spoken: `Escalating incident ${inc.id} to the secondary on-call war room now with audit receipt ${receipt.receiptId}.`,
       toolCalls,
       endCall: true,
       handoffData,
@@ -239,7 +292,7 @@ export async function processVoiceIntent({
   // 3. Acknowledge / claim incident intent
   if (/\b(ack|acknowledge|claim|take it|i got it|assign)\b/i.test(lower)) {
     inc.status = "ACKNOWLEDGED";
-    inc.owner = session.from || "voice-oncall";
+    inc.owner = maskCaller(session.from || "voice-oncall");
     inc.acknowledgedAtUtc = new Date().toISOString().slice(0, 19) + "Z";
     const receipt = store.recordAudit(
       "INCIDENT_ACKNOWLEDGED",
@@ -256,7 +309,10 @@ export async function processVoiceIntent({
 
   // 4. Live HTTP diagnostic probe intent
   if (/\b(probe|health|check|ping|latency|status|diagnos|test)\b/i.test(lower)) {
-    const probe = await runLiveHttpProbe(inc.probeUrl, fetchImpl);
+    if (typeof onFiller === "function") {
+      onFiller(`Probing ${inc.service} now. `);
+    }
+    const probe = await runLiveHttpProbe(inc.probeUrl, fetchImpl, { signal });
     const receipt = store.recordAudit(
       "LIVE_HTTP_PROBE",
       inc.id,
@@ -282,7 +338,12 @@ export async function processVoiceIntent({
 
   // 5. Gated mutating runbook proposals (require explicit spoken confirmation!)
   if (/\b(drain|rollback|canary|revert)\b/i.test(lower)) {
-    session.pendingAction = { action: "drain_canary", label: "drain canary traffic to stable revision" };
+    session.pendingAction = {
+      action: "drain_canary",
+      label: "drain canary traffic to stable revision",
+      incidentId: inc.id,
+      expiresAtMs: Date.now() + PENDING_ACTION_TTL_MS,
+    };
     return {
       spoken: `Safety check required. I am ready to drain canary traffic on ${inc.service} in ${inc.region} back to the last healthy revision. Say confirm to execute, or say cancel.`,
       toolCalls,
@@ -291,7 +352,12 @@ export async function processVoiceIntent({
   }
 
   if (/\b(scale|replicas|autoscale|capacity)\b/i.test(lower)) {
-    session.pendingAction = { action: "scale_replicas", label: "scale Cloud Run replicas by +2x" };
+    session.pendingAction = {
+      action: "scale_replicas",
+      label: "scale Cloud Run replicas by +2x",
+      incidentId: inc.id,
+      expiresAtMs: Date.now() + PENDING_ACTION_TTL_MS,
+    };
     return {
       spoken: `Safety check required. I am ready to double Cloud Run instance capacity for ${inc.service} in ${inc.region}. Say confirm to execute, or say cancel.`,
       toolCalls,
@@ -342,19 +408,19 @@ export async function processVoiceIntent({
 /**
  * Map DTMF keypad digits directly into deterministic incident actions.
  */
-export async function processDtmfDigit({ store, session, digit, fetchImpl = fetch }) {
+export async function processDtmfDigit({ store, session, digit, fetchImpl = fetch, signal = null, onFiller = null }) {
   const d = String(digit || "").trim();
   if (d === "1") {
-    return processVoiceIntent({ store, session, utterance: "acknowledge", fetchImpl });
+    return processVoiceIntent({ store, session, utterance: "acknowledge", fetchImpl, signal, onFiller });
   }
   if (d === "2") {
-    return processVoiceIntent({ store, session, utterance: "run live health probe", fetchImpl });
+    return processVoiceIntent({ store, session, utterance: "run live health probe", fetchImpl, signal, onFiller });
   }
   if (d === "3") {
-    return processVoiceIntent({ store, session, utterance: "drain canary", fetchImpl });
+    return processVoiceIntent({ store, session, utterance: "drain canary", fetchImpl, signal, onFiller });
   }
   if (d === "9") {
-    return processVoiceIntent({ store, session, utterance: "escalate to secondary bridge", fetchImpl });
+    return processVoiceIntent({ store, session, utterance: "escalate to secondary bridge", fetchImpl, signal, onFiller });
   }
   return {
     spoken: `Received keypad digit ${d}. Press 1 to acknowledge, 2 to run a live HTTP health probe, 3 to propose canary drain, or 9 to escalate.`,
